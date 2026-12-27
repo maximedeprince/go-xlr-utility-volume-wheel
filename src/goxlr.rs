@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,12 +10,18 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{sleep, MissedTickBehavior};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+use crate::config::ALL_CHANNELS;
 use crate::hook::VolumeEvent;
 
-const WS_URL: &str = "ws://localhost:14564/api/websocket";
+/// Building with `GOXLR_WS_URL` set points the app at another daemon, so it
+/// can be tried against a fake one without moving real faders.
+const WS_URL: &str = match option_env!("GOXLR_WS_URL") {
+    Some(url) => url,
+    None => "ws://localhost:14564/api/websocket",
+};
 const VOLUME_STEP: i32 = 5;
 const VOLUME_MIN: i32 = 0;
-const VOLUME_MAX: i32 = 255;
+pub const VOLUME_MAX: i32 = 255;
 const VOLUME_FALLBACK: i32 = 128;
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 
@@ -31,6 +37,24 @@ const SEND_INTERVAL: Duration = Duration::from_millis(25);
 /// it would clobber the local cache and make the next wheel event compute
 /// from a stale value, causing the fader to visibly bounce backwards.
 const COMMAND_GRACE: Duration = Duration::from_millis(500);
+
+/// Last known volume per channel, indexed like [`ALL_CHANNELS`]; -1 until
+/// the daemon has told us. Lets the tray thread show the level of the
+/// channel it switches to without asking the client.
+static LEVELS: [AtomicI32; ALL_CHANNELS.len()] = [const { AtomicI32::new(-1) }; ALL_CHANNELS.len()];
+
+pub fn last_volume(channel: &str) -> Option<i32> {
+    let idx = ALL_CHANNELS.iter().position(|c| *c == channel)?;
+    let value = LEVELS[idx].load(Ordering::Acquire);
+    (value >= 0).then_some(value)
+}
+
+fn remember(volumes: &mut HashMap<String, i32>, channel: &str, value: i32) {
+    if let Some(idx) = ALL_CHANNELS.iter().position(|c| *c == channel) {
+        LEVELS[idx].store(value, Ordering::Release);
+    }
+    volumes.insert(channel.to_string(), value);
+}
 
 #[derive(Serialize)]
 struct DaemonRequest {
@@ -141,7 +165,7 @@ async fn connect_and_run(
                     )
                     .await?;
                     next_id += 1;
-                    volumes.insert(channel.clone(), value);
+                    remember(&mut volumes, &channel, value);
                     last_command_at.insert(channel.clone(), now);
                     crate::osd::show(&channel, value, VOLUME_MAX);
                 }
@@ -191,7 +215,7 @@ where
         if let Some(map) = mixer.pointer("/levels/volumes").and_then(|v| v.as_object()) {
             for (name, val) in map {
                 if let Some(v) = val.as_i64() {
-                    volumes.insert(name.clone(), (v as i32).clamp(VOLUME_MIN, VOLUME_MAX));
+                    remember(&mut volumes, name, (v as i32).clamp(VOLUME_MIN, VOLUME_MAX));
                 }
             }
         }
@@ -226,8 +250,9 @@ fn handle_incoming(
                 }
             }
             if let Some(value) = patch.get("value").and_then(|v| v.as_i64()) {
-                volumes.insert(
-                    channel.to_string(),
+                remember(
+                    volumes,
+                    channel,
                     (value as i32).clamp(VOLUME_MIN, VOLUME_MAX),
                 );
             }

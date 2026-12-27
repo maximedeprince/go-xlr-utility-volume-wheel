@@ -7,6 +7,7 @@ mod hook;
 mod log;
 mod osd;
 mod settings;
+mod smooth;
 mod tray;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize};
