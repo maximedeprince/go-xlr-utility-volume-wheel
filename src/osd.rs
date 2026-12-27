@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -414,11 +416,15 @@ unsafe fn try_yeet(hwnd: HWND) {
     // Telemetry — these classes are also used by other shell flyouts and
     // many UWP apps, so log every candidate to make heuristic tuning
     // possible across Windows builds. Lands in %LOCALAPPDATA%\GoXLR
-    // Volume Wheel\app.log.
-    crate::log::info(&format!(
-        "[osd-probe] class={} size={}x{} pos=({},{})",
-        class_str, w, h, rect.left, rect.top
-    ));
+    // Volume Wheel\app.log. The sweep comes by every second and the
+    // heuristic only looks at class and size, so once per pair says it all.
+    let first = SIGHTINGS.with_borrow_mut(|seen| first_sighting(seen, class_str, w, h));
+    if first {
+        crate::log::info(&format!(
+            "[osd-probe] class={} size={}x{} pos=({},{})",
+            class_str, w, h, rect.left, rect.top
+        ));
+    }
 
     // Volume OSD heuristic: short pill, not full-width. The 300px ceiling
     // is loose enough to absorb DWM shadows but tight enough to spare
@@ -431,7 +437,26 @@ unsafe fn try_yeet(hwnd: HWND) {
     }
 
     apply_invisible(hwnd);
-    crate::log::info(&format!("[osd-yeet] class={} {}x{}", class_str, w, h));
+    if first {
+        crate::log::info(&format!("[osd-yeet] class={} {}x{}", class_str, w, h));
+    }
+}
+
+/// Class, width and height of the windows already in the log.
+type Sightings = HashSet<(String, i32, i32)>;
+
+/// A window being resized has a new size at every step; past this many
+/// there is nothing left to learn from another one.
+const MAX_SIGHTINGS: usize = 200;
+
+thread_local! {
+    // Only the OSD thread looks for windows: both the sweep and the
+    // accessibility hook run in its message loop.
+    static SIGHTINGS: RefCell<Sightings> = RefCell::new(HashSet::new());
+}
+
+fn first_sighting(seen: &mut Sightings, class: &str, w: i32, h: i32) -> bool {
+    seen.len() < MAX_SIGHTINGS && seen.insert((class.to_string(), w, h))
 }
 
 /// Triple-tap suppression. Each layer survives whatever the next one
@@ -661,6 +686,20 @@ mod tests {
             beside_bar(bar(-1080, -1020), -1080, 0),
             Some(-1020 + SMOOTH_BAR_GAP)
         );
+    }
+
+    #[test]
+    fn a_window_is_logged_once() {
+        let mut seen = Sightings::new();
+        assert!(first_sighting(&mut seen, "NativeHWNDHost", 300, 60));
+        assert!(!first_sighting(&mut seen, "NativeHWNDHost", 300, 60));
+        // Another size may be another verdict.
+        assert!(first_sighting(&mut seen, "NativeHWNDHost", 300, 61));
+        // Being resized for hours doesn't fill the log either.
+        let logged = (0..10_000)
+            .filter(|w| first_sighting(&mut seen, "Windows.UI.Core.CoreWindow", *w, 500))
+            .count();
+        assert_eq!(logged, MAX_SIGHTINGS - 2);
     }
 
     #[test]
