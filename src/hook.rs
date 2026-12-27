@@ -21,11 +21,11 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    PostThreadMessageW, RegisterClassExW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-    REGISTER_NOTIFICATION_FLAGS, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT,
-    WM_KEYDOWN, WM_KEYUP, WM_POWERBROADCAST, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WTSSESSION_CHANGE,
-    WNDCLASSEXW,
+    PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, REGISTER_NOTIFICATION_FLAGS, WH_KEYBOARD_LL, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_POWERBROADCAST, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -55,6 +55,18 @@ static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 /// Posted to the hook thread to ask for a re-installation. Win32 reserves
 /// `WM_APP..0xBFFF` for app-defined messages on a per-thread basis.
 const WM_REQUEST_REHOOK: u32 = WM_APP + 1;
+
+/// Windows calls low-level hooks newest first, and Smooth swallows the
+/// volume keys in a hook of its own. When it starts after us (it does at
+/// logon) or restarts after an update, we would never see a key again.
+/// There is no event for "somebody installed a hook", so while Smooth is
+/// running we move ours back to the front at this interval. It costs two
+/// system calls; everything but the volume keys is passed on to Smooth.
+const FRONT_TIMER_ID: usize = 1;
+const FRONT_INTERVAL_MS: u32 = 3_000;
+
+/// Only so that Smooth coming and going is logged once, not every tick.
+static SMOOTH_SEEN: AtomicBool = AtomicBool::new(false);
 
 /// Tray menu trigger: posts WM_REQUEST_REHOOK to the hook thread so the
 /// next pump iteration tears down and reinstalls the keyboard hook on the
@@ -143,6 +155,19 @@ unsafe extern "system" fn notify_wndproc(
     match msg {
         WM_INPUT => {
             handle_raw_input(HRAWINPUT(l_param.0 as *mut _));
+        }
+        WM_TIMER if w_param.0 == FRONT_TIMER_ID => {
+            let running = crate::smooth::is_running();
+            if running {
+                REHOOK_REQUESTED.store(true, Ordering::Release);
+            }
+            if SMOOTH_SEEN.swap(running, Ordering::AcqRel) != running {
+                crate::log::info(if running {
+                    "Smooth is running: keeping the volume keys ahead of it"
+                } else {
+                    "Smooth is gone"
+                });
+            }
         }
         WM_POWERBROADCAST => {
             if matches!(
@@ -310,6 +335,8 @@ pub fn run_hook(sender: UnboundedSender<VolumeEvent>, connected: Arc<AtomicBool>
         let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmodule, 0)
             .expect("SetWindowsHookExW failed");
 
+        SetTimer(notify_hwnd, FRONT_TIMER_ID, FRONT_INTERVAL_MS, None);
+
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
             if msg.message == WM_REQUEST_REHOOK {
@@ -319,10 +346,13 @@ pub fn run_hook(sender: UnboundedSender<VolumeEvent>, connected: Arc<AtomicBool>
             DispatchMessageW(&msg);
 
             if REHOOK_REQUESTED.swap(false, Ordering::AcqRel) {
-                let _ = UnhookWindowsHookEx(hook);
+                // New one first: if Windows refuses it we still have the old
+                // one. Hooks run on this very thread, so no key can come in
+                // between and be handled twice.
                 if let Ok(fresh) =
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmodule, 0)
                 {
+                    let _ = UnhookWindowsHookEx(hook);
                     hook = fresh;
                 }
             }

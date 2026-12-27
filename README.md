@@ -35,6 +35,7 @@ This app gives you a **secondary fader you can summon from anywhere**, mapped to
 - **Volume keys → GoXLR fader.** Up/Down adjust the active GoXLR channel by 5 (out of 0–255), with the Windows OSD suppressed and the system master volume left alone.
 - **Headset wheel support.** Wireless headsets (Logitech G Pro X 2 and friends) that route their wheel through vendor software bypassing the keyboard pipeline are picked up via raw HID Consumer Control.
 - **GoXLR-styled OSD.** Replaces the Windows volume pop-up with a horizontal pill showing the channel name, an orange progress bar and the percentage. Auto-positions on the monitor under the cursor — works across KVMs and DisplayMagician profiles.
+- **Works with [Smooth](https://github.com/fursonek/smooth).** Keeps the volume keys when that shell takes over the taskbar, and shows the channel in its pill where Smooth supports it. [Details below](#with-smooth).
 - **Settings window.** Left-click the tray icon to open a dark, custom-painted panel:
   - **Click a channel name** to control it *now*. The active channel is highlighted with an accent stripe + bold text.
   - **Tap the ★** to pick the **startup channel** — the one the app reopens with the next time Windows boots. Independent from the active selection.
@@ -88,6 +89,23 @@ A `?` button opens a built-in help screen (EN / FR).
 </p>
 
 That's it. Press your keyboard's volume up/down — the fader on the active channel moves and the Windows OSD stays out of the way.
+
+## With Smooth
+
+[Smooth](https://github.com/fursonek/smooth) replaces the Windows taskbar and takes the volume keys for itself. Nothing to configure on either side:
+
+- **The keys stay yours.** Smooth installs its own keyboard hook, and Windows asks the newest hook first. While Smooth is running, this app moves its hook back to the front every 3 seconds, so it does not matter which of the two starts first. Every other key still reaches Smooth. When GoXLR Utility is offline, the volume keys go to Smooth as usual.
+- **The channel shows in the pill**, with its name and level, if your version of Smooth accepts volumes from other programs. Smooth 0.6.0 does not yet.
+- **Otherwise the app's own OSD appears**, right next to Smooth's bar instead of on top of it. The same happens while Smooth steps aside for a game, or when *Settings → Shortcuts → Volume keys* is off in Smooth.
+
+The tray icon can be pinned to Smooth's bar under *Settings → Bar → Tray icons*.
+
+<details>
+<summary>The message, for other shells or tools</summary>
+
+A `WM_COPYDATA` to the window of class `SmoothShellHost`, with `dwData` = `0x4C455645` and UTF-8 JSON as data: `{"name": "Music", "value": 0.62}`, `value` from 0 to 1. An answer of `1` means "shown"; anything else and the app shows its own OSD. See [`src/smooth.rs`](src/smooth.rs).
+
+</details>
 
 ## How it works
 

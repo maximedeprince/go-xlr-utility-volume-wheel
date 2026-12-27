@@ -40,6 +40,13 @@ const NAME_WIDTH: i32 = 110;
 const NUMBER_WIDTH: i32 = 48;
 const BAR_HEIGHT: i32 = 6;
 
+/// Distance kept from Smooth's bar; the room it takes when it is out, kept
+/// free even while it hides; and how far from the edge of the screen it can
+/// reach before it must be an open panel instead.
+const SMOOTH_BAR_GAP: i32 = 12;
+const SMOOTH_BAR_MIN: i32 = 60;
+const SMOOTH_BAR_MAX: i32 = 160;
+
 const HIDE_TIMER_ID: usize = 1;
 const HIDE_TIMER_MS: u32 = 1500;
 /// Periodic safety-net sweep for Windows's native OSD. The accessibility
@@ -61,6 +68,7 @@ enum OsdMode {
 #[derive(Clone)]
 struct OsdState {
     channel: String,
+    /// Negative when the daemon hasn't told us the level yet.
     value: i32,
     max: i32,
     mode: OsdMode,
@@ -102,6 +110,8 @@ pub fn show_channel_switch(channel: &str) {
     update_and_kick(|s| {
         s.channel.clear();
         s.channel.push_str(channel);
+        s.value = crate::goxlr::last_volume(channel).unwrap_or(-1);
+        s.max = crate::goxlr::VOLUME_MAX;
         s.mode = OsdMode::Switch;
     });
 }
@@ -193,6 +203,13 @@ fn thread_main() {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
             if msg.message == WM_OSD_UPDATE {
+                // Smooth's pill does the talking when it can. This runs on
+                // the OSD thread so a slow answer never holds up a fader.
+                if shown_by_smooth() {
+                    let _ = KillTimer(hwnd, HIDE_TIMER_ID);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    continue;
+                }
                 // Re-sweep on every wheel turn — this is when Windows is
                 // most likely to lazily create or unhide its OSD, so we
                 // catch it just before our own window paints over it.
@@ -220,6 +237,19 @@ fn thread_main() {
     }
 }
 
+fn shown_by_smooth() -> bool {
+    let Some(state) = STATE.get() else {
+        return false;
+    };
+    let s = match state.lock() {
+        Ok(g) => g.clone(),
+        Err(e) => e.into_inner().clone(),
+    };
+    s.value >= 0
+        && s.max > 0
+        && crate::smooth::show_level(&s.channel, s.value as f32 / s.max as f32)
+}
+
 /// Center of the OSD on the monitor the cursor is on right now. Lets
 /// the OSD follow the user across displays — important for multi-screen
 /// rigs that switch a single active display at a time (KVM, DisplayFusion,
@@ -228,8 +258,10 @@ fn thread_main() {
 fn position() -> (i32, i32) {
     unsafe {
         let mut cursor = POINT::default();
+        let mut smooth_bar = None;
         let monitor_rect = if GetCursorPos(&mut cursor).is_ok() {
             let hmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            smooth_bar = crate::smooth::bar_rect(hmon);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -252,6 +284,9 @@ fn position() -> (i32, i32) {
             ),
         };
         let x = left + (right - left - OSD_WIDTH) / 2;
+        if let Some(y) = smooth_bar.and_then(|bar| beside_bar(bar, top, bottom)) {
+            return (x, y);
+        }
         // Win11 puts the volume OSD at bottom-center of the work area;
         // Win10 at top-center. Mirror that so our window lands directly
         // over Windows's and the user sees only ours.
@@ -261,6 +296,19 @@ fn position() -> (i32, i32) {
             top + 72
         };
         (x, y)
+    }
+}
+
+/// Right next to Smooth's bar, on the side facing the middle of the screen.
+/// `None` while one of its panels is open: the window then reaches far into
+/// the screen, and the usual place is as good as any.
+fn beside_bar(bar: RECT, top: i32, bottom: i32) -> Option<i32> {
+    if bar.top - top > bottom - bar.bottom {
+        let edge = bar.top.min(bottom - SMOOTH_BAR_MIN);
+        (bottom - bar.top <= SMOOTH_BAR_MAX).then_some(edge - SMOOTH_BAR_GAP - OSD_HEIGHT)
+    } else {
+        let edge = bar.bottom.max(top + SMOOTH_BAR_MIN);
+        (bar.bottom - top <= SMOOTH_BAR_MAX).then_some(edge + SMOOTH_BAR_GAP)
     }
 }
 
@@ -581,4 +629,43 @@ unsafe fn paint_switch(hdc: windows::Win32::Graphics::Gdi::HDC, s: &OsdState) {
         &mut name_rect,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bar(top: i32, bottom: i32) -> RECT {
+        RECT {
+            left: 500,
+            top,
+            right: 1500,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn osd_clears_smooths_bar() {
+        // At the bottom of a 1440 px screen: above it.
+        let y = beside_bar(bar(1380, 1440), 0, 1440).unwrap();
+        assert_eq!(y + OSD_HEIGHT + SMOOTH_BAR_GAP, 1380);
+        // At the top: below it.
+        assert_eq!(beside_bar(bar(0, 60), 0, 1440), Some(60 + SMOOTH_BAR_GAP));
+        // Hidden, it leaves a thread of 2 px, but it will want its room back.
+        assert_eq!(
+            beside_bar(bar(1438, 1440), 0, 1440),
+            beside_bar(bar(1380, 1440), 0, 1440)
+        );
+        // On a monitor that doesn't start at zero.
+        assert_eq!(
+            beside_bar(bar(-1080, -1020), -1080, 0),
+            Some(-1020 + SMOOTH_BAR_GAP)
+        );
+    }
+
+    #[test]
+    fn open_panel_is_not_the_bar() {
+        assert_eq!(beside_bar(bar(800, 1440), 0, 1440), None);
+        assert_eq!(beside_bar(bar(0, 700), 0, 1440), None);
+    }
 }
