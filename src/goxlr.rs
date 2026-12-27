@@ -74,14 +74,22 @@ pub async fn run_client(
     active_channel: Arc<AtomicUsize>,
     connected: Arc<AtomicBool>,
 ) {
+    // The utility may stay closed for days and we try every few seconds:
+    // the same failure goes into the log once.
+    let mut last_failure = String::new();
     loop {
         match connect_and_run(&mut rx, &active_channel, &connected).await {
             Ok(()) => return,
             Err(err) => {
                 if connected.swap(false, Ordering::AcqRel) {
                     crate::log::error(&format!("WebSocket dropped: {}", err));
+                    last_failure.clear();
                 } else {
-                    crate::log::error(&format!("WebSocket connect failed: {}", err));
+                    let failure = err.to_string();
+                    if failure != last_failure {
+                        crate::log::error(&format!("WebSocket connect failed: {}", failure));
+                        last_failure = failure;
+                    }
                 }
                 sleep(RECONNECT_DELAY).await;
             }
