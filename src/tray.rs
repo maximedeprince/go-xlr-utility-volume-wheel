@@ -412,15 +412,13 @@ fn parse_hotkey(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
                     } else {
                         return None;
                     }
-                } else if let Some(n_str) = key.strip_prefix('f') {
-                    let n: u32 = n_str.parse().ok()?;
+                } else {
+                    let n: u32 = key.strip_prefix('f')?.parse().ok()?;
                     if !(1..=24).contains(&n) {
                         return None;
                     }
                     // VK_F1 = 0x70 … VK_F24 = 0x87.
                     vk = Some(0x70 + n - 1);
-                } else {
-                    return None;
                 }
             }
         }
@@ -464,5 +462,36 @@ fn put(rgba: &mut [u8], n: i32, x: i32, y: i32, color: &[u8; 4]) {
     if (0..n).contains(&x) && (0..n).contains(&y) {
         let i = ((y * n + x) * 4) as usize;
         rgba[i..i + 4].copy_from_slice(color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkeys_are_read() {
+        let all = MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT | MOD_ALT;
+        assert_eq!(parse_hotkey("ctrl+shift+alt+v"), Some((all, 'V' as u32)));
+        assert_eq!(
+            parse_hotkey("Win + F24"),
+            Some((MOD_NOREPEAT | MOD_WIN, 0x87))
+        );
+        assert_eq!(parse_hotkey("f"), Some((MOD_NOREPEAT, 'F' as u32)));
+    }
+
+    #[test]
+    fn unknown_keys_are_refused() {
+        for spec in [
+            "",
+            "ctrl",
+            "ctrl+é",
+            "ctrl+f0",
+            "ctrl+f25",
+            "ctrl+fx",
+            "ctrl+home",
+        ] {
+            assert_eq!(parse_hotkey(spec), None, "{spec}");
+        }
     }
 }
